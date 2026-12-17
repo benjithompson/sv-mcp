@@ -162,21 +162,73 @@ async def test_update_rejects_invalid_object_action_without_calling_api(manager)
     assert "Invalid objectAction 'BOGUS'" in result.error
 
 
-async def test_update_sends_only_id_when_nothing_provided(manager):
+STORED_WEBHOOK = {
+    "id": 3,
+    "name": "notify team",
+    "actionType": "WEBHOOK",
+    "definition": {"urlValue": "https://hooks.example.com/old", "urlMethod": "POST"},
+    "conditions": [{"matcher": {"key": "${m_team_push}", "matcherName": "equals", "matchingValue": "yes"}}],
+}
+
+
+def _api(stored=None, read_error=None):
+    """Fake vs_api_request: GET returns the stored action raw, PATCH echoes success."""
+    async def fake(token, method, endpoint, **kwargs):
+        if method == "GET":
+            return BaseResult(error=read_error) if read_error else BaseResult(result=[stored], total=1)
+        return BaseResult(result=[])
+    return fake
+
+
+def _patch_call(mock_req):
+    patches = [c for c in mock_req.call_args_list if c.args[1] == "PATCH"]
+    assert len(patches) == 1
+    return patches[0]
+
+
+async def test_update_rejects_empty_update_without_calling_api(manager):
     with patch("sv_mcp.tools.vs.action_manager.vs_api_request") as mock_req:
-        mock_req.return_value = BaseResult(result=[])
-        await manager.update(workspace_id=1, transaction_id=2, action_id=3)
-    assert mock_req.call_args.args[1] == "PATCH"
-    assert mock_req.call_args.args[2] == "/workspaces/1/transactions/2/actions/3"
-    assert mock_req.call_args.kwargs["result_formatter"] is format_actions
-    assert mock_req.call_args.kwargs["json"] == {"id": 3}
+        result = await manager.update(workspace_id=1, transaction_id=2, action_id=3)
+    mock_req.assert_not_called()
+    assert "Nothing to update" in result.error
 
 
-async def test_update_sends_provided_fields(manager):
+async def test_update_with_only_definition_keeps_stored_conditions(manager):
+    # Issue #10: the PATCH clears a field left out of the body, so the stored conditions must be resent.
+    definition = {"urlValue": "https://hooks.example.com/new", "urlMethod": "POST"}
+    with patch("sv_mcp.tools.vs.action_manager.vs_api_request", side_effect=_api(STORED_WEBHOOK)) as mock_req:
+        await manager.update(1, 2, 3, definition=definition)
+    read = mock_req.call_args_list[0]
+    assert read.args[1:3] == ("GET", "/workspaces/1/transactions/2/actions/3")
+    sent = _patch_call(mock_req)
+    assert sent.args[2] == "/workspaces/1/transactions/2/actions/3"
+    assert sent.kwargs["result_formatter"] is format_actions
+    assert sent.kwargs["json"] == {
+        "id": 3,
+        "name": "notify team",
+        "definition": definition,
+        "conditions": STORED_WEBHOOK["conditions"],
+    }
+
+
+async def test_update_with_only_conditions_keeps_stored_name_and_definition(manager):
+    with patch("sv_mcp.tools.vs.action_manager.vs_api_request", side_effect=_api(STORED_WEBHOOK)) as mock_req:
+        await manager.update(1, 2, 3, conditions=CONDITIONS)
+    assert _patch_call(mock_req).kwargs["json"] == {
+        "id": 3,
+        "name": "notify team",
+        "definition": STORED_WEBHOOK["definition"],
+        "conditions": CONDITIONS,
+    }
+
+
+async def test_update_sends_provided_fields_without_reading(manager):
     definition = {"anyKey": "any value"}
     with patch("sv_mcp.tools.vs.action_manager.vs_api_request") as mock_req:
         mock_req.return_value = BaseResult(result=[])
         await manager.update(1, 2, 3, action_name="renamed", definition=definition, conditions=CONDITIONS)
+    assert mock_req.call_count == 1
+    assert mock_req.call_args.args[1] == "PATCH"
     assert mock_req.call_args.kwargs["json"] == {
         "id": 3,
         "name": "renamed",
@@ -186,17 +238,24 @@ async def test_update_sends_provided_fields(manager):
 
 
 async def test_update_sends_empty_conditions_to_clear_them(manager):
-    with patch("sv_mcp.tools.vs.action_manager.vs_api_request") as mock_req:
-        mock_req.return_value = BaseResult(result=[])
+    with patch("sv_mcp.tools.vs.action_manager.vs_api_request", side_effect=_api(STORED_WEBHOOK)) as mock_req:
         await manager.update(1, 2, 3, conditions=[])
-    assert mock_req.call_args.kwargs["json"] == {"id": 3, "conditions": []}
+    assert _patch_call(mock_req).kwargs["json"]["conditions"] == []
+
+
+async def test_update_does_not_patch_when_read_fails(manager):
+    with patch("sv_mcp.tools.vs.action_manager.vs_api_request",
+               side_effect=_api(read_error="Action not found")) as mock_req:
+        result = await manager.update(1, 2, 3, action_name="renamed")
+    assert [c.args[1] for c in mock_req.call_args_list] == ["GET"]
+    assert "was not changed" in result.error
+    assert "Action not found" in result.error
 
 
 async def test_update_dumps_web_action_definition(manager):
-    with patch("sv_mcp.tools.vs.action_manager.vs_api_request") as mock_req:
-        mock_req.return_value = BaseResult(result=[])
+    with patch("sv_mcp.tools.vs.action_manager.vs_api_request", side_effect=_api(STORED_WEBHOOK)) as mock_req:
         await manager.update(1, 2, 3, definition=WebAction(**WEB_ACTION))
-    sent = mock_req.call_args.kwargs["json"]["definition"]
+    sent = _patch_call(mock_req).kwargs["json"]["definition"]
     assert isinstance(sent, dict)
     assert sent["urlValue"] == "https://hooks.example.com/notify"
     assert sent["urlMethod"] == "POST"

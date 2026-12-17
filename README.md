@@ -148,7 +148,7 @@ Create and update accept an optional `sqlHint`: the SQLite query that selects th
 | Create an HTTP Call         | Creates an HTTP Call sync action                                                               |
 | Create a Web Hook           | Creates a Webhook async                                                                        |
 | Create a State Update       | Creates a State Update action that stores, updates, or deletes service data, or sets or increments a global variable |
-| Update an Action            | Partially updates an action's name, definition, or conditions                                  |
+| Update an Action            | Partially updates an action's name, definition, or conditions; fields left out keep their stored values |
 | Delete an Action            | Deletes an action from a transaction                                                           |
 | Reorder Actions             | Sets the execution order of a transaction's actions                                            |
 | Assign keystore             | Assign keystore asset to an existing action                                                    |
@@ -349,7 +349,7 @@ Every create action accepts optional `conditions`; the action only runs when all
 A typical end-to-end flow an AI assistant can run with these tools:
 
 1. **Seed the data:** `virtual_services_test_data` → `create_from_schema` with the data entities and `global_variables` (e.g. `{"order_counter": "0"}`).
-2. **Define the transactions:** `virtual_services_http_transaction` → `create` a `POST /orders` transaction and a `GET /orders/{id}` transaction whose response reads the stored rows with `${#each (blazeData 'orders' 'where …')}`.
+2. **Define the transactions:** `virtual_services_http_transaction` → `create` a `POST /orders` transaction and a `GET /orders/{id}` transaction whose response reads the stored rows with `${#each (blazeData 'orders' 'where …')}`. `${blazeDataSize 'orders'}` counts the rows, but takes no query: `${blazeDataSize 'orders' '…'}` breaks the whole response template (the raw template text is returned).
 3. **Make it stateful:** `virtual_services_action` → `create_state_update` on the POST transaction (store the order, increment `order_counter`). For a global variable the definition is `{"model": "", "filters": [], "parameters": [{"key": "order_counter", "value": "1"}], "objectAction": "INCREMENT_VALUE"}` (or `UPDATE_VALUE` to set it). To store a row, use `"model": "orders"`, `"objectAction": "STORE_OBJECT"` and one parameter per field. For update or delete object, add `"filters": [{"key": "id", "operation": "EQUALS", "values": ["${request.query.id}"]}]` to select the rows. The operations are `EQUALS`, `LESS_THAN`, `GREATER_THAN`, `STARTS_WITH`, `ENDS_WITH`, and `IN_LIST`.
 4. **Verify in the sandbox:** `virtual_services_sandbox` → `init` the POST, wait for `generation_status`, `test_request`, then do the same for the GET. The sandbox state is not always consistent between calls, so treat this as a quick check.
 5. **Deploy:** `virtual_services_virtual_service` → `create` + `deploy`.
