@@ -129,6 +129,10 @@ class ActionManager:
             invalid = _invalid_state_update(definition)
             if invalid:
                 return invalid
+        if action_name is None and definition is None and conditions is None:
+            return BaseResult(error="Nothing to update: provide action_name, definition or conditions.")
+        endpoint = (f"{WORKSPACES_ENDPOINT}/{workspace_id}/{VS_TRANSACTIONS_ENDPOINT}/{transaction_id}/"
+                    f"{VS_ACTIONS_ENDPOINT}/{action_id}")
         action_body: Dict[str, Any] = {"id": action_id}
         if action_name is not None:
             action_body["name"] = action_name
@@ -136,10 +140,25 @@ class ActionManager:
             action_body["definition"] = definition.model_dump() if isinstance(definition, WebAction) else definition
         if conditions is not None:
             action_body["conditions"] = conditions
+        if len(action_body) < 4:
+            # The PATCH is not a merge: a field left out of the body is cleared (measured 2026-12-17 for
+            # conditions, which then let the action run on every match). Resend the stored value of every field
+            # the caller did not give, read raw so it goes back to the API exactly as the API returned it.
+            current = await vs_api_request(self.token, "GET", endpoint)
+            if current.error:
+                return BaseResult(error=f"Could not read action {action_id} before updating it, so it was not "
+                                        f"changed: {current.error}")
+            stored = current.result[0] if current.result and isinstance(current.result[0], dict) else None
+            if stored is None:
+                return BaseResult(error=f"Could not read action {action_id} before updating it, so it was not "
+                                        f"changed: unexpected response from the API.")
+            for field in ("name", "definition", "conditions"):
+                if field not in action_body and field in stored:
+                    action_body[field] = stored[field]
         return await vs_api_request(
             self.token,
             "PATCH",
-            f"{WORKSPACES_ENDPOINT}/{workspace_id}/{VS_TRANSACTIONS_ENDPOINT}/{transaction_id}/{VS_ACTIONS_ENDPOINT}/{action_id}",
+            endpoint,
             result_formatter=format_actions,
             json=action_body
         )
@@ -225,7 +244,10 @@ def register(mcp, token: Optional[BzmToken]) -> None:
                     Copy its exact shape from a real example, as explained below.
                 conditions (list[ActionCondition]): Optional. Conditions that must all be true for the action to run.
                     See ActionCondition schema below.
-        - update: Updates an action of any type. Only the provided fields are changed.
+        - update: Updates an action of any type. Only the provided fields are changed: the tool reads the action
+            first and sends its current values for the fields left out, because the API clears a field that is
+            missing from the update (an action whose conditions are cleared runs on every match).
+            At least one of action_name, definition or conditions is required.
             args(dict):
                 workspace_id (int): Mandatory. The id of the workspace.
                 transaction_id (int): Mandatory. The id of the transaction.
@@ -234,7 +256,8 @@ def register(mcp, token: Optional[BzmToken]) -> None:
                 definition (WebAction | dict): Optional. The complete new definition: a WebAction for HTTP_CALL
                     and WEBHOOK actions, the state update dict for STATE_UPDATE actions. Read the action first
                     and change its current definition.
-                conditions (list[ActionCondition]): Optional. The new conditions of the action.
+                conditions (list[ActionCondition]): Optional. The new conditions of the action. Send [] to remove
+                    all conditions.
         - delete: Deletes an action.
             args(dict):
                 workspace_id (int): Mandatory. The id of the workspace.
@@ -272,7 +295,9 @@ def register(mcp, token: Optional[BzmToken]) -> None:
               target entity or global variable. Data parameter names contain only letters, digits and
               underscores, and cannot start with a digit.
             - Read the state back in a transaction response with ${#each (blazeData 'entity' 'where ...')},
-              ${blazeDataSize 'entity'}, ${sql '...'} or ${globalName}.
+              ${blazeDataSize 'entity'}, ${sql '...'} or ${globalName}. blazeDataSize takes only the entity
+              name: ${blazeDataSize 'entity' '<query>'} breaks the whole response template (SV returns the raw
+              template text).
             - Definition shape (not published; taken from real actions):
                 {"model": "", "filters": [], "parameters": [{"key": "<name>", "value": "<value>"}],
                  "objectAction": "UPDATE_VALUE"}
